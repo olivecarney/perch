@@ -4,7 +4,7 @@
 
 The dashboard and API share the same origin. Examples run on the installed Proxmox/systemd server, which uses HTTP port 80 (`http://127.0.0.1`, with no port suffix). From another machine, replace `127.0.0.1` with the dashboard's IP or hostname. For a local development build, use `http://127.0.0.1:3000` instead.
 
-There is no authentication. Anyone who can reach the server can read and change the collection. Browser cross-origin writes are rejected, but that is not access control for scripts or other clients.
+There is no authentication. Anyone who can reach the server can read and change the collection. Browser cross-origin writes are rejected, but that is not access control for scripts or other clients. Requests whose `Host` header is not an [allowed hostname](installation.md#allowed-hostnames) return HTTP 403.
 
 ## Read the collection
 

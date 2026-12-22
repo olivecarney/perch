@@ -8,7 +8,8 @@
 | --- | --- |
 | `src/main.rs` | Startup, embedded assets, routes and collection mutations |
 | `src/model.rs` | App fields, validation, ordering and persistence; Rust unit tests |
-| `src/lib.rs` | Exposes the model module |
+| `src/hosts.rs` | `Host` header allowlist; Rust unit tests |
+| `src/lib.rs` | Exposes the library modules |
 | `public/shell.html` | Dashboard and editor markup |
 | `public/app.css` | Layout and greyscale styling |
 | `public/app.js` | UI state, API requests, editing, uploads and drag/button ordering |
@@ -38,6 +39,8 @@ Array order is display order. Reordering requires an exact permutation of curren
 
 Native builds default to loopback port 3000. Docker runs as UID/GID `10001:10001` on internal port 3000 with `/data/apps.json`; the documented `80:3000` mapping exposes host port 80. Packaged systemd installations run as `perch`, normally on port 80 with `/var/lib/perch/apps.json`.
 
-The native updater verifies release checksums before stopping the service, replaces the executable atomically and attempts rollback if startup or the HTTP health check fails. It preserves the collection, environment file and service unit. See [Proxmox operations](proxmox.md) for details and limitations.
+The native updater verifies release checksums before stopping the service, replaces the executable, unit and update scripts by atomic rename, and rolls them back together if startup or the HTTP health check fails. It preserves the collection, environment file and systemd drop-ins. `update` is a symlink to the same script that upgrades Debian packages first. Release archives must not gain new filenames: the v0.1.3 updater rejects unknown members. See [Proxmox operations](proxmox.md) for details and limitations.
+
+A layer around every route rejects unknown `Host` headers, which blocks DNS rebinding. Topcoat's origin policy separately rejects cross-origin writes.
 
 Perch has no authentication or TLS layer. Deployment access control belongs at the network or authenticated reverse proxy boundary.

@@ -1,4 +1,5 @@
 """End-to-end checks against a disposable Perch process and data directory."""
+import http.client
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ class PerchHTTP(unittest.TestCase):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         self.base = f'http://127.0.0.1:{port}'
-        self.process = subprocess.Popen([str(BINARY)], env={**os.environ, 'HOST':'127.0.0.1', 'PORT':str(port), 'PERCH_DATA':str(self.path)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process = subprocess.Popen([str(BINARY)], env={**os.environ, 'HOST':'127.0.0.1', 'PORT':str(port), 'PERCH_DATA':str(self.path), 'PERCH_ALLOWED_HOSTS':'perch.example.com, Dash.Example.org'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
                 self.request()
@@ -82,6 +83,46 @@ class PerchHTTP(unittest.TestCase):
                 self.request(payload, headers)
             self.assertEqual(error.exception.code, expected)
         self.assertEqual(self.request()[1], [])
+
+    def raw(self, method, path, hosts, body=None, headers=None):
+        connection = http.client.HTTPConnection(self.base.removeprefix('http://'), timeout=5)
+        try:
+            connection.putrequest(method, path, skip_host=True)
+            for host in hosts:
+                connection.putheader('Host', host)
+            for name, value in {**(headers or {}), 'Content-Length':str(len(body or b''))}.items():
+                connection.putheader(name, value)
+            connection.endheaders(body)
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    def test_host_header_is_checked_for_reads_and_writes(self):
+        body = json.dumps({'action':'reorder','ids':[]}).encode()
+        machine = socket.gethostname().lower()
+        for host in ['127.0.0.1', '192.168.1.50:8080', '[::1]:3000', '[2001:db8::1]', 'localhost',
+                     'LocalHost.:80', machine, machine + '.local', machine + '.lan:80',
+                     machine + '.home.arpa', 'perch.example.com', 'dash.example.org:443']:
+            with self.subTest(host):
+                self.assertEqual(self.raw('GET', '/', [host]), 200)
+                self.assertEqual(self.raw('GET', '/api/apps', [host]), 200)
+                self.assertEqual(self.raw('POST', '/api/apps', [host], body), 200)
+                self.assertEqual(self.raw('POST', '/api/apps', [host], body, {'Origin':'http://'+host}), 200)
+                self.assertEqual(self.raw('POST', '/api/apps', [host], body, {'Origin':'https://evil.example'}), 403)
+        rejected = [[], [''], ['evil.example'], ['evil.example:80'], ['sub.perch.example.com'],
+                    ['127.0.0.1.evil.example'], ['localhost:bad'], ['[::1'], ['::1'], ['b\xe4d'],
+                    ['localhost', 'evil.example'], ['localhost', 'localhost']]
+        for hosts in rejected:
+            with self.subTest(hosts):
+                for path in ['/', '/app.css', '/app.js', '/logos.mjs', '/icons/server.svg',
+                             '/fonts/jetbrains-mono-v1.woff2', '/api/apps', '/missing']:
+                    self.assertEqual(self.raw('GET', path, hosts), 403, path)
+                self.assertEqual(self.raw('POST', '/api/apps', hosts, body), 403)
+        # Neither forwarding headers nor a matching origin make a foreign host acceptable.
+        forged = {'X-Forwarded-Host':'localhost', 'Forwarded':'host=localhost', 'Origin':'http://evil.example'}
+        self.assertEqual(self.raw('GET', '/api/apps', ['evil.example'], headers=forged), 403)
+        self.assertEqual(self.raw('POST', '/api/apps', ['evil.example'], body, forged), 403)
+        self.assertEqual(self.raw('GET', 'http://evil.example/api/apps', ['localhost']), 403)
 
     def test_failed_save_does_not_change_in_memory_apps(self):
         self.path.mkdir()

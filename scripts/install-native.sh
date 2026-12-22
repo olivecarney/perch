@@ -16,7 +16,8 @@ main() {
     exec 9>/run/lock/perch-install.lock
     flock -n 9 || perch_die 'Another Perch install/update is running.'
     [[ ! -e /usr/local/bin/perch && ! -e /etc/systemd/system/perch.service ]] ||
-        perch_die 'Perch is already installed. Use perch-update.'
+        perch_die 'Perch is already installed. Use update.'
+    perch_check_update_command
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends ca-certificates curl
@@ -33,6 +34,7 @@ main() {
     install -d -m 0755 /usr/local/lib/perch
     install -m 0755 "$SCRIPT_DIR/perch" /usr/local/bin/perch
     install -m 0755 "$SCRIPT_DIR/perch-update" /usr/local/sbin/perch-update
+    ln -sfn /usr/local/sbin/perch-update "$UPDATE_COMMAND"
     install -m 0644 "$SCRIPT_DIR/release-common.sh" "$SCRIPT_DIR/VERSION" /usr/local/lib/perch/
     install -m 0644 "$SCRIPT_DIR/perch.service" /etc/systemd/system/perch.service
     # Preserve any configuration on a partial-install retry.

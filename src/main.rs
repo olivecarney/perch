@@ -1,14 +1,18 @@
-use perch::model::{App, persist, reorder, validate};
+use perch::{
+    hosts::{AllowedHosts, machine_hostname},
+    model::{App, persist, reorder, validate},
+};
 use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::Mutex;
 use topcoat::{
     Result,
     context::Cx,
     router::{
-        Body, Router,
+        Body, Layer, LayerFuture, Next, Path, Router,
         content::{Css, Js, Json},
-        error::{bad_request, not_found},
-        page, path_param,
+        error::{bad_request, forbidden, not_found},
+        header, page, path_param,
+        request::{headers, uri},
         response::Response,
         route,
     },
@@ -22,6 +26,29 @@ struct Store {
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 fn store() -> &'static Mutex<Store> {
     STORE.get().expect("store initialized before serving")
+}
+
+/// Rejects unknown hosts on every request, including unmatched routes.
+struct HostCheck(AllowedHosts);
+impl Layer for HostCheck {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+    fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        let mut hosts = headers(cx).get_all(header::HOST).iter();
+        // Exactly one Host header; an absolute-form request target must also pass.
+        let allowed = match (hosts.next(), hosts.next()) {
+            (Some(host), None) => host.to_str().is_ok_and(|host| self.0.allows(host)),
+            _ => false,
+        } && uri(cx)
+            .authority()
+            .is_none_or(|authority| self.0.allows(authority.as_str()));
+        if allowed {
+            next.run(cx, body)
+        } else {
+            Box::pin(async { Err(forbidden().into()) })
+        }
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -45,6 +72,10 @@ async fn main() -> Result<()> {
         .set(Mutex::new(Store { apps, path }))
         .ok()
         .expect("initialize once");
+    let allowed_hosts = AllowedHosts::new(
+        machine_hostname().as_deref(),
+        &std::env::var("PERCH_ALLOWED_HOSTS").unwrap_or_default(),
+    );
     println!(
         "Perch · http://{}:{}",
         std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
@@ -52,6 +83,7 @@ async fn main() -> Result<()> {
     );
     topcoat::start(
         Router::builder()
+            .layer(HostCheck(allowed_hosts))
             .page(home)
             .route(styles)
             .route(font)

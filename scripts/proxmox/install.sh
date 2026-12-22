@@ -111,7 +111,7 @@ perch_set_defaults() {
     if grep -Fxq local-lvm <<< "$roots"; then STORAGE=local-lvm; fi
     TEMPLATE_STORAGE=$(head -1 <<< "$templates")
     BRIDGE=$(perch_bridges | head -1)
-    if perch_bridges | grep -Fxq vmbr0; then BRIDGE=vmbr0; fi
+    if perch_bridges | grep -Fx vmbr0 > /dev/null; then BRIDGE=vmbr0; fi
 }
 
 perch_in_range() {
@@ -168,7 +168,7 @@ perch_validate_field() {
         SWAP) perch_in_range "$value" 0 1048576 ;;
         DISK) perch_in_range "$value" 2 1048576 ;;
         PORT) perch_in_range "$value" 1 65535 ;;
-        BRIDGE) [[ -n $value ]] && perch_bridges | grep -Fxq -- "$value" ;;
+        BRIDGE) [[ -n $value ]] && perch_bridges | grep -Fx -- "$value" > /dev/null ;;
         IP) [[ $value == dhcp ]] || perch_cidr4 "$value" ;;
         GATEWAY) [[ $IP == dhcp && -z $value ]] || perch_gateway4 "$value" ;;
         IPV6) [[ $value == auto || $value == dhcp || $value == manual ]] || perch_cidr6 "$value" ;;
@@ -520,7 +520,7 @@ perch_host_main() (
     for command in pveversion pct pveam pvesm pvesh curl sha256sum tar awk flock perl ssh-keygen; do
         command -v "$command" > /dev/null || perch_die "Required host command not found: $command"
     done
-    pveversion | grep -q '^pve-manager/' || perch_die 'This is not a Proxmox VE host.'
+    pveversion | grep '^pve-manager/' > /dev/null || perch_die 'This is not a Proxmox VE host.'
     [[ $(uname -m) == x86_64 ]] || perch_die 'Only x86_64 hosts are currently supported.'
     exec 9>/run/lock/perch-lxc-install.lock
     flock -n 9 || perch_die 'Another Perch LXC installer is running.'
@@ -565,7 +565,7 @@ perch_host_main() (
     template=$(pveam available --section system | awk '$2 ~ /^debian-13-standard_.*_amd64\.tar\.(zst|xz|gz)$/ {print $2}' | sort -V | tail -1)
     [[ -n $template ]] || perch_die 'No Debian 13 amd64 standard template available. Check your Proxmox version/template catalogue.'
     volume="$TEMPLATE_STORAGE:vztmpl/$template"
-    if ! pveam list "$TEMPLATE_STORAGE" | awk 'NR > 1 {print $1}' | grep -Fxq -- "$volume"; then
+    if ! pveam list "$TEMPLATE_STORAGE" | awk 'NR > 1 {print $1}' | grep -Fx -- "$volume" > /dev/null; then
         pveam download "$TEMPLATE_STORAGE" "$template"
     fi
     attempted=1
@@ -592,11 +592,13 @@ perch_host_main() (
     perch_configure_ssh
     pct exec "$CTID" -- rm -rf /root/perch-install
     complete=1
-    local address url
+    local address url update_command=update
+    # An older release chosen in Advanced has no `update` command.
+    grep -q '^perch_update_all()' "$work/bundle/perch-update" || update_command=/usr/local/sbin/perch-update
     address=$(pct exec "$CTID" -- hostname -I | awk '{for(i=1;i<=NF;i++) if($i !~ /:/) {print $i;exit};print $1}')
     url=$(perch_url "${address:-<container-ip>}" "$PORT")
     printf '\nPerch installed in CT %s. Open %s/\n' "$CTID" "$url"
-    printf 'Show addresses: pct exec %s -- hostname -I\nUpdate: pct exec %s -- perch-update\n' "$CTID" "$CTID"
+    printf 'Show addresses: pct exec %s -- hostname -I\nUpdate: pct exec %s -- %s\n' "$CTID" "$CTID" "$update_command"
 )
 # bash -c/stdin has no source filename; sourcing a file must remain side-effect free.
 if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]:-} == "$0" ]]; then

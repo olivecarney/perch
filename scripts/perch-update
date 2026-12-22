@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Updates only the executable. Never reads, writes, or migrates application data.
+# Updates the executable, unit and update scripts as one transaction. Never touches
+# application data, /etc/default/perch or systemd drop-ins.
+# Installed as `update` (a symlink to this file), it upgrades Debian packages first.
 set -Eeuo pipefail
 umask 077
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -11,66 +13,158 @@ else
 fi
 BINARY=/usr/local/bin/perch
 STATE_DIR=/usr/local/lib/perch
+UNIT=/etc/systemd/system/perch.service
+UPDATER=/usr/local/sbin/perch-update
+REBOOT_REQUIRED=/var/run/reboot-required
 
-perch_update() (
-    # Subshell-scoped state survives Bash unwinding before the EXIT trap.
-    version=${1:-latest} work='' backup='' candidate='' replacing=0
-    [[ -f $BINARY && ! -L $BINARY ]] || perch_die "Missing regular executable: $BINARY"
-    work=$(mktemp -d)
-    # shellcheck disable=SC2317,SC2329 # Invoked indirectly by the EXIT trap (ShellCheck 0.9+).
-    cleanup_update() {
-        local status=$?
-        trap - EXIT INT TERM
-        if ((replacing)); then
-            printf 'Update failed; restoring the previous binary.\n' >&2
-            if mv -f -- "$backup" "$BINARY"; then
-                if [[ -f $work/VERSION.previous ]]; then
-                    install -m 0644 "$work/VERSION.previous" "$STATE_DIR/VERSION" || true
-                fi
-                systemctl reset-failed perch || true
-                if ! systemctl restart perch || ! perch_healthy; then
-                    printf 'Previous binary restored, but service is unhealthy. Check journalctl -u perch.\n' >&2
-                fi
-            else
-                printf 'ROLLBACK FAILED. Previous binary retained at %s\n' "$backup" >&2
-            fi
-        elif [[ -n $backup ]]; then
-            rm -f -- "$backup"
+# Transaction state is global: Bash unwinds local variables before the EXIT trap,
+# and signals sent to this process must reach the shell that owns the traps.
+work='' replacing=0 command_missing=0 count=0
+sources=() targets=() modes=() staged=() backups=()
+
+perch_manage() {
+    [[ ! -L $2 && ! -d $2 ]] || perch_die "Not a regular file: $2. Nothing was changed."
+    sources[count]=$1 targets[count]=$2 modes[count]=$3 staged[count]='' backups[count]=''
+    count=$((count + 1))
+}
+
+perch_rollback() {
+    local i failed=0
+    printf 'Update failed; restoring the previous version.\n' >&2
+    for ((i=0; i<count; i++)); do
+        if [[ -z ${backups[i]} ]]; then
+            rm -f -- "${targets[i]}" || failed=1
+        elif mv -f -- "${backups[i]}" "${targets[i]}"; then
+            backups[i]=''
+        else
+            printf 'ROLLBACK FAILED. Previous %s retained at %s\n' "${targets[i]}" "${backups[i]}" >&2
+            backups[i]='' failed=1
         fi
-        [[ -z $candidate ]] || rm -f -- "$candidate"
-        rm -rf -- "$work"
-        exit "$status"
-    }
-    trap cleanup_update EXIT
+    done
+    if ((command_missing)); then rm -f -- "$UPDATE_COMMAND" || failed=1; fi
+    systemctl daemon-reload
+    systemctl reset-failed perch
+    if ! systemctl restart perch || ! perch_healthy; then
+        printf 'The previous version is unhealthy. Check journalctl -u perch.\n' >&2
+    elif ((!failed)); then
+        printf 'Previous version restored and running.\n' >&2
+    fi
+}
+
+perch_cleanup() {
+    local i
+    for ((i=0; i<count; i++)); do
+        [[ -z ${staged[i]} ]] || rm -f -- "${staged[i]}"
+        [[ -z ${backups[i]} ]] || rm -f -- "${backups[i]}"
+    done
+    [[ -z $work ]] || rm -rf -- "$work"
+}
+
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly by the EXIT trap (ShellCheck 0.9+).
+perch_abort() {
+    local status=$?
+    trap - EXIT
+    # A second Ctrl-C, a closed terminal or a failed step must not cut the rollback short.
+    trap '' HUP INT TERM PIPE
+    set +e
+    if ((replacing)); then perch_rollback; fi
+    perch_cleanup
+    exit "$status"
+}
+
+perch_update() {
+    local version=${1:-latest} bundle i changed=0
+    [[ -f $BINARY && ! -L $BINARY ]] || perch_die "Missing regular executable: $BINARY"
+    perch_check_update_command
+    trap perch_abort EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    work=$(mktemp -d)
     perch_download "$work" "$version"
-    if [[ -f $STATE_DIR/VERSION ]]; then cp -p "$STATE_DIR/VERSION" "$work/VERSION.previous"; fi
-    candidate=$(mktemp "$BINARY.new.XXXXXX")
-    backup=$(mktemp "$BINARY.previous.XXXXXX")
-    install -m 0755 "$work/bundle/perch" "$candidate"
-    cp -p -- "$BINARY" "$backup"
-    # Backups and replacement live on the binary's filesystem for atomic rename.
-    # Mark rollback necessary BEFORE stopping/replacing, including signal failures.
-    replacing=1
-    systemctl stop perch
-    mv -f -- "$candidate" "$BINARY"
-    systemctl reset-failed perch || true
-    systemctl restart perch
-    perch_healthy || perch_die 'Updated service did not pass its HTTP health check.'
-    install -m 0644 "$work/bundle/VERSION" "$STATE_DIR/VERSION.new"
-    mv -f -- "$STATE_DIR/VERSION.new" "$STATE_DIR/VERSION"
-    replacing=0
-    printf 'Perch updated to %s.\n' "$(cat "$STATE_DIR/VERSION")"
-)
+    bundle=$work/bundle
+    perch_manage "$bundle/perch" "$BINARY" 0755
+    perch_manage "$bundle/perch.service" "$UNIT" 0644
+    # Releases before v0.1.4 have no `update` support: keep the current scripts on a downgrade.
+    if perch_has_update_command "$bundle"; then
+        perch_manage "$bundle/perch-update" "$UPDATER" 0755
+        perch_manage "$bundle/release-common.sh" "$STATE_DIR/release-common.sh" 0644
+        [[ -L $UPDATE_COMMAND ]] || command_missing=1 changed=1
+    fi
+    # VERSION stays last: it is replaced only after the health check.
+    perch_manage "$bundle/VERSION" "$STATE_DIR/VERSION" 0644
+    for ((i=0; i<count; i++)); do
+        cmp -s -- "${sources[i]}" "${targets[i]}" || changed=1
+    done
+    if ((changed)); then
+        # Staged files and backups share their target's filesystem for atomic renames.
+        for ((i=0; i<count; i++)); do
+            staged[i]=$(mktemp "${targets[i]}.new.XXXXXX")
+            install -m "${modes[i]}" "${sources[i]}" "${staged[i]}"
+            if [[ -e ${targets[i]} ]]; then
+                backups[i]=$(mktemp "${targets[i]}.previous.XXXXXX")
+                cp -p -- "${targets[i]}" "${backups[i]}"
+            fi
+        done
+        # Mark rollback necessary BEFORE stopping/replacing, including signal failures.
+        replacing=1
+        systemctl stop perch
+        for ((i=0; i<count-1; i++)); do mv -f -- "${staged[i]}" "${targets[i]}"; done
+        if ((command_missing)); then ln -s "$UPDATER" "$UPDATE_COMMAND"; fi
+        systemctl daemon-reload
+        systemctl reset-failed perch || true
+        systemctl restart perch
+        perch_healthy || perch_die 'Updated service did not pass its HTTP health check.'
+        mv -f -- "${staged[count-1]}" "${targets[count-1]}"
+        replacing=0
+        printf 'Perch updated to %s.\n' "$(cat "$STATE_DIR/VERSION")"
+    else
+        printf 'Perch %s is already up to date; the service was not restarted.\n' "$(cat "$STATE_DIR/VERSION")"
+    fi
+    trap - EXIT HUP INT TERM
+    perch_cleanup
+}
+
+perch_upgrade_packages() (
+    # Maintainer scripts expect the normal umask and must not inherit the update lock.
+    umask 022
+    export DEBIAN_FRONTEND=noninteractive
+    # By default apt-get update exits 0 even when a package index cannot be fetched.
+    apt-get -o APT::Update::Error-Mode=any update || exit 1
+    apt-get -y -o DPkg::Lock::Timeout=60 \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade
+) 9>&-
+
+perch_installed_version() {
+    if [[ -f $STATE_DIR/VERSION ]]; then cat "$STATE_DIR/VERSION"; else printf 'unknown\n'; fi
+}
+
+perch_update_all() {
+    local previous health=healthy reboot=no
+    previous=$(perch_installed_version)
+    printf 'Updating Debian packages...\n'
+    perch_upgrade_packages ||
+        perch_die 'Debian package update failed, so Perch was not changed. Fix the apt error above and run update again.'
+    printf '\nUpdating Perch...\n'
+    perch_update "${1:-latest}"
+    perch_healthy || health='UNHEALTHY (check journalctl -u perch)'
+    [[ ! -e $REBOOT_REQUIRED ]] || reboot='yes (restart the container)'
+    printf '\nPerch version:   %s -> %s\nService health:  %s\nReboot required: %s\n' \
+        "$previous" "$(perch_installed_version)" "$health" "$reboot"
+    [[ $health == healthy ]]
+}
 
 main() {
     [[ $EUID == 0 ]] || perch_die 'Run as root inside the Perch container.'
     [[ $(uname -m) == x86_64 ]] || perch_die 'Only Linux x86_64 releases are currently supported.'
-    (($# <= 1)) || perch_die 'Usage: perch-update [vX.Y.Z]'
+    (($# <= 1)) || perch_die "Usage: ${0##*/} [vX.Y.Z]"
     # util-linux flock is supplied by the Debian base image. Same lock as bootstrap.
     exec 9>/run/lock/perch-install.lock
     flock -n 9 || perch_die 'Another Perch install/update is running.'
-    perch_update "${1:-latest}"
+    if [[ ${0##*/} == update ]]; then
+        perch_update_all "${1:-latest}"
+    else
+        perch_update "${1:-latest}"
+    fi
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

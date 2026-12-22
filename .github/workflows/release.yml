@@ -89,6 +89,7 @@ jobs:
           trap cleanup EXIT
           sudo bash package/install-native.sh
           test "$(systemctl show -p User --value perch)" = perch
+          test "$(readlink -f /usr/bin/update)" = /usr/local/sbin/perch-update
           curl --fail --silent --show-error --noproxy '*' http://127.0.0.1/ > /dev/null
           curl --fail --silent --show-error --noproxy '*' \
             -H 'Content-Type: application/json' \

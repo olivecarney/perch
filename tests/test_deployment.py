@@ -1,6 +1,8 @@
 """Shell transaction tests; no Proxmox host or systemd daemon is contacted."""
 import hashlib
 import io
+import os
+import re
 import shlex
 from pathlib import Path
 import subprocess
@@ -331,16 +333,22 @@ class Deployment(unittest.TestCase):
         self.assertIn('checksum', result.stderr.lower())
         self.assertFalse((self.path / 'download/bundle/perch').exists())
 
+    # Redirect every managed path into the test directory.
+    PATHS = '''
+            BINARY="$PWD/perch" STATE_DIR="$PWD/state" UNIT="$PWD/perch.service"
+            UPDATER="$PWD/perch-update" UPDATE_COMMAND="$PWD/update"
+            mkdir "$STATE_DIR"
+            printf v0.1.0 > "$STATE_DIR/VERSION"
+            bundle_scripts() { local file; for file in perch.service perch-update release-common.sh; do
+              printf 'next %s\\n' "$file" > "$1/bundle/$file"; done; }
+    '''
+
     def update(self, mode):
         (self.path / 'perch').write_text('previous-binary')
         (self.path / 'apps.json').write_text('[{"id":42}]')
         before = (self.path / 'apps.json').stat()
-        result = self.shell('scripts/perch-update', f'''
-            BINARY="$PWD/perch"
-            STATE_DIR="$PWD/state"
-            mkdir "$STATE_DIR"
-            printf v0.1.0 > "$STATE_DIR/VERSION"
-            perch_download() {{ mkdir -p "$1/bundle";
+        result = self.shell('scripts/perch-update', self.PATHS + f'''
+            perch_download() {{ mkdir -p "$1/bundle"; bundle_scripts "$1";
               printf next-binary > "$1/bundle/perch";
               printf v0.2.0 > "$1/bundle/VERSION";
               {"return 1" if mode == "download" else ":"}; }}
@@ -381,12 +389,8 @@ class Deployment(unittest.TestCase):
     def test_termination_during_restart_rolls_back(self):
         (self.path / 'perch').write_text('previous-binary')
         (self.path / 'apps.json').write_text('[{"id":42}]')
-        result = self.shell('scripts/perch-update', '''
-            BINARY="$PWD/perch"
-            STATE_DIR="$PWD/state"
-            mkdir "$STATE_DIR"
-            printf v0.1.0 > "$STATE_DIR/VERSION"
-            perch_download() { mkdir -p "$1/bundle";
+        result = self.shell('scripts/perch-update', self.PATHS + '''
+            perch_download() { mkdir -p "$1/bundle"; bundle_scripts "$1";
               printf next-binary > "$1/bundle/perch";
               printf v0.2.0 > "$1/bundle/VERSION"; }
             systemctl() {
@@ -440,6 +444,279 @@ class Deployment(unittest.TestCase):
         for value in ['256.1.1.1', '1.2.3', '1.2.3.4,bridge=evil', '1.2.3.04', 'a.b.c.d']:
             result = self.shell('scripts/proxmox/install.sh', f'perch_ipv4 "{value}"')
             self.assertNotEqual(result.returncode, 0, value)
+
+
+def package(directory, version):
+    """Run the workflow's own packaging commands with a placeholder binary."""
+    text = (ROOT / '.github/workflows/release.yml').read_text()
+    commands = text.split('mkdir -p dist package\n')[1].split('epoch=$(git log')[0]
+    build = directory / 'build'
+    for name in ['scripts', 'deploy', 'public', 'LICENSE', 'THIRD_PARTY.md']:
+        build.mkdir(exist_ok=True)
+        (build / name).symlink_to(ROOT / name)
+    (build / 'target/test/release').mkdir(parents=True)
+    (build / 'target/test/release/perch').write_text(f'binary {version}')
+    (build / 'package').mkdir()
+    subprocess.run(['bash', '-euc', commands], cwd=build, check=True,
+                   env={**os.environ, 'TARGET': 'test', 'version': version.removeprefix('v')})
+    return build / 'package'
+
+
+STUBS = {
+    'uname': 'echo x86_64',
+    'flock': 'exit 0',
+    'sleep': 'exit 0',
+    'apt-get': """echo "apt-get $* [$DEBIAN_FRONTEND $(umask)]" >> "$TEST_LOG"
+[[ $TEST_MODE != apt-"${!#}" ]]""",
+    'systemctl': """echo "systemctl $*" >> "$TEST_LOG"
+if [[ $1 == restart && $TEST_MODE == term ]] && grep -q "$TEST_NEXT" "$TEST_ROOT/usr/local/bin/perch"; then
+    kill -TERM "$PPID"
+fi""",
+    'curl': """out='' url='' head=0
+while (($#)); do
+    case "$1" in
+        --output) out=$2; shift ;;
+        --head) head=1 ;;
+        --write-out|--proto|--retry|--connect-timeout|--max-time|--noproxy) shift ;;
+        --*) ;;
+        *) url=$1 ;;
+    esac
+    shift
+done
+case "$url" in
+    */api/apps) [[ $TEST_MODE != health ]] || ! grep -q "$TEST_NEXT" "$TEST_ROOT/usr/local/bin/perch" ;;
+    */releases/latest) echo "https://github.com/olivecarney/perch/releases/tag/$TEST_NEXT" ;;
+    *) cp "$TEST_ROOT/release/${url##*/}" "$out" ;;
+esac""",
+}
+
+
+class ManagedUpdate(unittest.TestCase):
+    """Runs the real scripts as processes, with only their absolute paths relocated."""
+    NEXT = 'v0.9.0'
+    PRESERVED = ['var/lib/perch/apps.json', 'etc/default/perch',
+                 'etc/systemd/system/perch.service.d/http.conf']
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name).resolve()
+        self.root = self.temp / 'root'
+        self.log = self.temp / 'log'
+        for name in ['usr/bin', 'usr/local/bin', 'usr/local/sbin', 'usr/local/lib/perch',
+                     'etc/default', 'etc/systemd/system/perch.service.d', 'var/lib/perch',
+                     'var/run', 'run/lock', 'release']:
+            (self.root / name).mkdir(parents=True)
+        stubs = self.temp / 'stubs'
+        stubs.mkdir()
+        for name, body in STUBS.items():
+            (stubs / name).write_text('#!/usr/bin/env bash\n' + body + '\n')
+            (stubs / name).chmod(0o755)
+        for name, content in zip(self.PRESERVED, ['[{"id":42}]', 'HOST=0.0.0.0\nPORT=3000\n', '[Service]\n']):
+            (self.root / name).write_text(content)
+        self.env = {**os.environ, 'PATH': f'{stubs}:{os.environ["PATH"]}', 'TEST_LOG': str(self.log),
+                    'TEST_ROOT': str(self.root), 'TEST_NEXT': self.NEXT}
+        self.install(ROOT / 'tests/fixtures/v0.1.3', 'v0.1.3')
+        self.publish()
+
+    def relocate(self, text):
+        for path in ['/usr/local/', '/usr/bin/update', '/etc/', '/run/lock', '/var/run/']:
+            text = re.sub(r'(?<![\w.])' + re.escape(path), str(self.root) + path, text)
+        return text.replace('$EUID == 0', '0 == 0')
+
+    def write(self, name, content, mode):
+        (self.root / name).write_text(content)
+        (self.root / name).chmod(mode)
+
+    def install(self, source, version):
+        """Lay out exactly the files that release's native installer creates."""
+        self.write('usr/local/bin/perch', f'binary {version}', 0o755)
+        self.write('usr/local/sbin/perch-update', self.relocate((source / 'perch-update').read_text()), 0o755)
+        self.write('usr/local/lib/perch/release-common.sh',
+                   self.relocate((source / 'release-common.sh').read_text()), 0o644)
+        self.write('usr/local/lib/perch/VERSION', version + '\n', 0o644)
+        self.write('etc/systemd/system/perch.service', (source / 'perch.service').read_text(), 0o644)
+
+    def publish(self):
+        bundle = package(self.temp, self.NEXT)
+        for name in ['perch-update', 'release-common.sh']:
+            (bundle / name).write_text(self.relocate((bundle / name).read_text()))
+        self.bundle = bundle
+        self.archive(bundle)
+
+    def archive(self, bundle):
+        name = 'perch-x86_64-unknown-linux-musl.tar.gz'
+        file = self.root / 'release' / name
+        with tarfile.open(file, 'w:gz') as tar:
+            tar.add(bundle, '.')
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        (file.parent / 'SHA256SUMS').write_text(f'{digest}  {name}\n')
+
+    def run_command(self, *command, mode=''):
+        self.log.write_text('')
+        return subprocess.run(command, env={**self.env, 'TEST_MODE': mode}, text=True, capture_output=True)
+
+    def migrate(self, mode=''):
+        """Run the documented command, minus the `pct exec 123 --` prefix."""
+        guide = (ROOT / 'docs/proxmox.md').read_text()
+        line = next(line for line in guide.splitlines() if line.startswith('pct exec 123 -- bash -c '))
+        words = shlex.split(line)
+        return self.run_command(*words[4:6], self.relocate(words[6]), mode=mode)
+
+    def update(self, mode=''):
+        return self.run_command(str(self.root / 'usr/bin/update'), mode=mode)
+
+    def snapshot(self):
+        return {str(path.relative_to(self.root)):
+                (path.lstat().st_mode, os.readlink(path) if path.is_symlink() else path.read_bytes())
+                for path in self.root.rglob('*')
+                if (path.is_symlink() or path.is_file()) and 'run/lock' not in str(path)}
+
+    def preserved(self):
+        return [((self.root / name).stat().st_ino, (self.root / name).stat().st_mtime_ns,
+                 (self.root / name).read_bytes()) for name in self.PRESERVED]
+
+    def make_current_layout_outdated(self):
+        """A migrated container whose every managed file differs from the release."""
+        self.assertEqual(self.migrate().returncode, 0)
+        self.write('usr/local/bin/perch', 'binary v0.8.0', 0o755)
+        self.write('usr/local/lib/perch/VERSION', 'v0.8.0\n', 0o644)
+        for name in ['usr/local/sbin/perch-update', 'usr/local/lib/perch/release-common.sh',
+                     'etc/systemd/system/perch.service']:
+            with (self.root / name).open('a') as file:
+                file.write('\n# v0.8.0\n')
+
+    def assert_on_release(self):
+        for installed, source in [('usr/local/bin/perch', 'perch'),
+                                  ('usr/local/sbin/perch-update', 'perch-update'),
+                                  ('usr/local/lib/perch/release-common.sh', 'release-common.sh'),
+                                  ('usr/local/lib/perch/VERSION', 'VERSION'),
+                                  ('etc/systemd/system/perch.service', 'perch.service')]:
+            file = self.root / installed
+            self.assertEqual(file.read_bytes(), (self.bundle / source).read_bytes(), installed)
+            executable = source in ('perch', 'perch-update')
+            self.assertEqual(file.stat().st_mode & 0o777, 0o755 if executable else 0o644, installed)
+        self.assertEqual((self.root / 'usr/bin/update').readlink(), self.root / 'usr/local/sbin/perch-update')
+        leftovers = [name for name in self.snapshot() if '.new.' in name or '.previous.' in name]
+        self.assertEqual(leftovers, [])
+
+    def test_full_update_replaces_every_managed_file(self):
+        self.make_current_layout_outdated()
+        (self.root / 'var/run/reboot-required').touch()
+        before = self.preserved()
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_on_release()
+        self.assertEqual(self.preserved(), before)
+        log = self.log.read_text().splitlines()
+        self.assertIn(' update [noninteractive 0022]', log[0])
+        self.assertIn('--force-confold upgrade [noninteractive 0022]', log[1])
+        self.assertLess(log.index('systemctl daemon-reload'), log.index('systemctl restart perch'))
+        self.assertIn('v0.8.0 -> v0.9.0', result.stdout)
+        self.assertRegex(result.stdout, r'Service health: +healthy')
+        self.assertRegex(result.stdout, r'Reboot required: yes')
+
+    def test_already_current_update_does_not_restart(self):
+        self.assertEqual(self.migrate().returncode, 0)
+        before = self.snapshot()
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already up to date', result.stdout)
+        self.assertRegex(result.stdout, r'Reboot required: no')
+        self.assertIn('apt-get', self.log.read_text())
+        self.assertNotRegex(self.log.read_text(), 'systemctl (stop|restart|daemon-reload)')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_changed_managed_file_on_current_version_is_repaired(self):
+        self.assertEqual(self.migrate().returncode, 0)
+        with (self.root / 'etc/systemd/system/perch.service').open('a') as file:
+            file.write('# edited\n')
+        self.assertEqual(self.update().returncode, 0)
+        self.assert_on_release()
+
+    def test_apt_failure_leaves_perch_untouched(self):
+        self.make_current_layout_outdated()
+        before = self.snapshot()
+        for step in ['update', 'upgrade']:
+            result = self.update(mode='apt-' + step)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Perch was not changed', result.stderr)
+            self.assertNotIn('systemctl', self.log.read_text())
+            self.assertEqual(self.snapshot(), before)
+
+    def test_failures_restore_every_managed_file(self):
+        self.make_current_layout_outdated()
+        before, preserved = self.snapshot(), self.preserved()
+        for mode, status in [('health', 1), ('term', 143)]:
+            with self.subTest(mode):
+                result = self.update(mode=mode)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn('Previous version restored', result.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.preserved(), preserved)
+                calls = [line for line in self.log.read_text().splitlines() if line.startswith('systemctl')]
+                self.assertEqual(calls.count('systemctl restart perch'), 2)
+                self.assertEqual(calls.count('systemctl daemon-reload'), 2)
+
+    def test_failed_migration_restores_old_layout(self):
+        before = self.snapshot()
+        for mode in ['health', 'term']:
+            with self.subTest(mode):
+                self.assertNotEqual(self.migrate(mode=mode).returncode, 0)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_migration_from_v0_1_3_is_repeatable(self):
+        before = self.preserved()
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_on_release()
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already up to date', result.stdout)
+        self.assertNotIn('systemctl restart', self.log.read_text())
+        self.assert_on_release()
+        self.assertEqual(self.preserved(), before)
+
+    def test_migration_after_v0_1_3_updater_installed_the_new_binary(self):
+        # Also proves the real v0.1.3 updater accepts the new archive's members.
+        result = self.run_command(str(self.root / 'usr/local/sbin/perch-update'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'usr/local/lib/perch/VERSION').read_text().strip(), self.NEXT)
+        self.assertFalse((self.root / 'usr/bin/update').exists())
+        self.assertEqual(self.migrate().returncode, 0)
+        self.assert_on_release()
+
+    def test_v0_1_3_updater_rejects_new_archive_members(self):
+        # Guards the test above: the fixture really enforces its allowlist.
+        (self.bundle / 'update').write_text('new file')
+        self.archive(self.bundle)
+        result = self.run_command(str(self.root / 'usr/local/sbin/perch-update'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Unexpected release archive member: ./update', result.stderr)
+
+    def test_downgrade_keeps_scripts_that_support_update(self):
+        self.assertEqual(self.migrate().returncode, 0)
+        old = ROOT / 'tests/fixtures/v0.1.3'
+        for name in ['perch-update', 'release-common.sh', 'perch.service']:
+            (self.bundle / name).write_text((old / name).read_text())
+        (self.bundle / 'perch').write_text('binary v0.1.3')
+        (self.bundle / 'VERSION').write_text('v0.1.3\n')
+        self.archive(self.bundle)
+        script = self.root / 'usr/local/sbin/perch-update'
+        before = script.read_bytes()
+        result = self.run_command(str(script), 'v0.1.3')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'usr/local/bin/perch').read_text(), 'binary v0.1.3')
+        self.assertEqual(script.read_bytes(), before)
+        self.assertNotIn('apt-get', self.log.read_text())
+
+    def test_unrelated_update_command_is_never_overwritten(self):
+        self.write('usr/bin/update', 'someone else', 0o755)
+        before = self.snapshot()
+        result = self.migrate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not belong to Perch', result.stderr)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == '__main__':

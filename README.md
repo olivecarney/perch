@@ -15,6 +15,18 @@ A minimal homelab dashboard built with Rust and [Topcoat](https://github.com/tok
 
 Follow the [Proxmox VE installation guide](docs/proxmox.md) to create a managed container. The installed dashboard uses **HTTP port 80**: open **`http://<container-ip>/`**, with no port number needed in the address.
 
+### Update
+
+Type `update` as root inside the container, or run this on the Proxmox host with your container ID:
+
+```sh
+pct exec 123 -- update
+```
+
+This updates the Debian packages, Perch, its service and the updater. Containers installed with v0.1.3 or earlier need a [one-time migration](docs/proxmox.md#one-time-migration-from-v013-or-earlier) first.
+
+**Using a reverse proxy or custom DNS name?** Set [`PERCH_ALLOWED_HOSTS`](docs/proxmox.md#allowed-hostnames) before upgrading to v0.1.4, or Perch returns HTTP 403 for that name.
+
 ## Run locally from source
 
 Build with **Rust 1.98 or newer**:

@@ -26,11 +26,18 @@ Uploaded logos are included in the JSON backup. Bundled logos ship with the bina
 
 For a packaged systemd installation, use `/var/lib/perch/apps.json`, owner `perch:perch`, directory mode `0750` and file mode `0640`. Run `systemctl stop perch` before restoring and `systemctl start perch` afterwards. Proxmox host commands are in the [container guide](proxmox.md#updates-and-backups).
 
+## Update a container installation
+
+Back up your collection, then type `update` as root inside the container, or run `pct exec 123 -- update` on the Proxmox host. It updates the Debian packages first, then Perch, its service and the updater, and rolls Perch back if the new version is unhealthy. Containers installed with v0.1.3 or earlier need a [one-time migration](proxmox.md#one-time-migration-from-v013-or-earlier).
+
+If you use a reverse proxy or custom DNS name, set [`PERCH_ALLOWED_HOSTS`](proxmox.md#allowed-hostnames) before upgrading to v0.1.4.
+
 ## Common problems
 
 | Symptom | What to check |
 | --- | --- |
 | Another device cannot connect | Bind to a LAN-reachable interface; check the server IP, port and firewall. Native builds default to loopback port 3000; packaged LXC installs default to port 80. |
+| Every page returns 403 "forbidden" | The hostname in the address is not allowed. Use the IP address, or add the name to [`PERCH_ALLOWED_HOSTS`](installation.md#allowed-hostnames) and restart. |
 | Startup fails | Read terminal output or service logs. Check the port is available, the configured data path is correct and existing JSON is valid. |
 | Changes cannot be saved | The process needs write access to both the collection and its directory. Check free disk space and read-only mounts. |
 | Dashboard is unexpectedly empty | Check `PERCH_DATA` and the working directory. A different relative path can create a new collection. |

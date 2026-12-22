@@ -48,6 +48,20 @@ perch_download() {
 }
 # END RELEASE DOWNLOAD
 
+# `pct exec` searches only /sbin, /bin, /usr/sbin and /usr/bin, not /usr/local.
+UPDATE_COMMAND=/usr/bin/update
+
+perch_check_update_command() {
+    if [[ -L $UPDATE_COMMAND ]]; then
+        [[ $(readlink "$UPDATE_COMMAND") != */perch-update ]] || return 0
+    elif [[ ! -e $UPDATE_COMMAND ]]; then
+        return 0
+    fi
+    perch_die "$UPDATE_COMMAND exists but does not belong to Perch. Move it away and retry; nothing was changed."
+}
+
+perch_has_update_command() { grep -q '^perch_update_all()' "$1/perch-update"; }
+
 perch_valid_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535))
 }

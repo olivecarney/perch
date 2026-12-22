@@ -88,8 +88,8 @@ The installer uses an unprivileged Debian 13 CT with nesting enabled for systemd
 isolation. Privileged containers, device passthrough and post-install hooks are
 not supported.
 
-The 512 MiB RAM default gives Debian and APT more headroom during installation;
-Advanced can select 256 MiB. These remain **starting defaults, not measured
+The 512 MiB RAM default gives Debian and APT more headroom during installation and
+each `update`, which runs APT inside the container; Advanced can select 256 MiB. These remain **starting defaults, not measured
 Proxmox minimums**. Perch's single-thread service has no server-side image
 processing, but Debian, APT, logs and app data also need resources. Maximum
 supported inline logos can consume about 12 MB of JSON before in-memory overhead.
@@ -120,6 +120,20 @@ the `perch` user can bind port 80, blocks privilege escalation and makes the fil
 state directory and private temporary storage. Local overrides belong in
 `systemctl edit perch`.
 
+### Allowed hostnames
+
+To block DNS rebinding attacks, Perch rejects requests with an unknown `Host` header
+with HTTP 403. IP addresses, `localhost`, the container's hostname, and that hostname
+with `.local`, `.lan` or `.home.arpa` always work. For a reverse proxy or any other DNS
+name, add the exact hostnames, separated by commas, to `/etc/default/perch`:
+
+```ini
+PERCH_ALLOWED_HOSTS=perch.example.com,dash.example.org
+```
+
+Then run `systemctl restart perch`. Leave out schemes, ports and wildcards. Older
+releases ignore this setting, so you can add it before upgrading.
+
 **There is no built-in authentication or TLS.** Anyone with network access can
 read and modify your shortcuts. Do not forward this port to the internet. Restrict
 access with your network/firewall or use an authenticated HTTPS reverse proxy.
@@ -130,8 +144,8 @@ in the [Proxmox container configuration documentation](https://raw.githubusercon
 
 ### Existing installations on port 3000
 
-Binary updates preserve your configuration and service unit, so they do not change
-an existing installation's port. To switch an existing CT to standard HTTP, run
+Updates preserve your configuration, so they do not change an existing
+installation's port. To switch an existing CT to standard HTTP, run
 these commands as root **inside that CT** (`pct enter 123` from the host):
 
 ```bash
@@ -153,33 +167,62 @@ publishes it on host port 80.
 
 ### Updates and backups
 
-From the Proxmox host:
+Type `update` as root inside the container, or run it from the Proxmox host:
 
 ```bash
-pct exec 123 -- perch-update
+pct exec 123 -- update
 ```
 
-Or run `perch-update` as root inside the CT. To choose a published version:
+This upgrades the Debian packages, keeping your existing configuration files, and
+then updates Perch: the binary, the systemd unit and the update scripts themselves.
+It finishes with the old and new versions, service health and whether a reboot is
+required. If apt fails, Perch is left untouched. If Perch is already up to date, it
+is not restarted. Containers installed with v0.1.3 or earlier need the
+[one-time migration](#one-time-migration-from-v013-or-earlier) first.
+
+> **Using a reverse proxy or custom DNS name?** From v0.1.4, Perch answers only to
+> known hostnames. Set [`PERCH_ALLOWED_HOSTS`](#allowed-hostnames) **before upgrading**,
+> or that name returns HTTP 403. Access by IP address always works.
+
+To update only Perch, or to choose a published version, use `perch-update`. `pct exec`
+does not search `/usr/local`, so give the full path from the host:
 
 ```bash
-pct exec 123 -- perch-update v0.1.3
+pct exec 123 -- /usr/local/sbin/perch-update v0.1.4
 ```
 
 The updater resolves the latest stable GitHub release once, downloads its x86_64
 archive and SHA-256 manifest, and verifies the checksum before stopping Perch.
-The replacement uses an atomic rename on the same filesystem. Startup and an HTTP
-check against `/api/apps` must succeed; otherwise the previous binary is restored
-and restarted. Interrupted updates also attempt rollback (except untrappable
-power loss or `SIGKILL`). A lock prevents overlapping native installs/updates.
-The installed version is in `/usr/local/lib/perch/VERSION`.
+Files are replaced by atomic rename on the same filesystem. Startup and an HTTP
+check against `/api/apps` must succeed; otherwise the binary, unit, scripts and
+version marker are restored together and the previous version is restarted.
+Interrupted updates also roll back (except untrappable power loss or `SIGKILL`; run
+`update` again after those). Debian package upgrades are not rolled back. A lock
+prevents overlapping native installs/updates. The installed version is in
+`/usr/local/lib/perch/VERSION`. Choosing a release older than v0.1.4 keeps the
+current update scripts, so `update` still works.
 
-Updates replace **only the executable and version marker**. They never write,
-delete or migrate `apps.json`, and preserve your service settings. Back up the
-collection before updates; a future release with a data format change may need
-manual compatibility checks. Service/updater changes in future releases may also
-require a separately documented maintenance step. Checksums detect corrupted
+Updates never modify `apps.json`, `/etc/default/perch` or systemd drop-ins, but they
+do replace `/etc/systemd/system/perch.service`; keep local changes in
+`systemctl edit perch`. Back up the collection before updates; a future release with
+a data format change may need manual compatibility checks. Checksums detect corrupted
 transfers; they rely on the integrity of the GitHub repository and release account,
 and are not independent signatures.
+
+#### One-time migration from v0.1.3 or earlier
+
+The updater in those releases replaces only the binary, so it cannot install `update`.
+Run this once from the Proxmox host, replacing `123` with your CT ID:
+
+```bash
+pct exec 123 -- bash -c 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; . /usr/local/lib/perch/release-common.sh; perch_download "$d"; bash "$d/bundle/perch-update"'
+```
+
+Inside the container, run the same command from `bash -c` onwards. It downloads and
+verifies the latest release using the checks already installed in the container, then
+runs that release's updater with the rollback described above. It is safe to run
+again, and works if `perch-update` has already installed the new binary. Use `update`
+from then on.
 
 To copy your collection to the host:
 
@@ -210,7 +253,8 @@ finished and both the archive and `SHA256SUMS` are published. For a checksum
 failure, retry and investigate the release; do not bypass verification. For
 startup failures, check logs and data permissions. Malformed existing JSON stops
 Perch rather than overwriting the collection. A rollback failure reports the
-retained previous-binary path for manual recovery.
+retained path of each previous file for manual recovery. An HTTP 403 for every page
+means the hostname is not [allowed](#allowed-hostnames).
 
 If installation fails after CT creation, inspect the retained CT before making
 changes. It may be partially configured. Choose a new ID for another attempt, or
@@ -230,7 +274,7 @@ To remove only Perch while keeping the CT and collection, run inside the CT:
 ```bash
 systemctl disable --now perch
 rm -f /etc/systemd/system/perch.service /etc/default/perch
-rm -f /usr/local/bin/perch /usr/local/sbin/perch-update
+rm -f /usr/local/bin/perch /usr/local/sbin/perch-update /usr/bin/update
 rm -rf /usr/local/lib/perch
 systemctl daemon-reload
 ```

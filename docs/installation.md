@@ -34,6 +34,7 @@ For the packaged Linux x86_64 release and managed service, follow the [Proxmox g
 | `HOST` | `127.0.0.1` | Network interface to bind |
 | `PORT` | `3000` | Local binary default; packaged systemd installations set `80` |
 | `PERCH_DATA` | `data/apps.json` | Writable app collection file |
+| `PERCH_ALLOWED_HOSTS` | empty | Extra [allowed hostnames](#allowed-hostnames), separated by commas |
 
 For access from other devices on your trusted LAN:
 
@@ -59,6 +60,8 @@ docker run -d \
   perch
 ```
 
+To open it by hostname instead of IP address, add `-e PERCH_ALLOWED_HOSTS=<docker-host>` with that exact name: Perch sees the container's hostname, not the Docker host's.
+
 The container runs as UID/GID `10001:10001` and stores its collection at `/data/apps.json`. Bind-mounted directories must be writable by that user. The Docker recipe has not yet been validated in this project; the native release build is tested.
 
 Open `http://<docker-host>/`, with no port suffix. The `80:3000` mapping publishes HTTP port 80 on the host while keeping the container process on its non-privileged port 3000. Host port 80 must be available. The named volume keeps data when the container is replaced. Back it up before removing the volume; see [storage and recovery](operations.md).
@@ -66,5 +69,16 @@ Open `http://<docker-host>/`, with no port suffix. The `80:3000` mapping publish
 ## Network access
 
 `HOST=127.0.0.1` permits connections from the local machine. `HOST=0.0.0.0` listens on all IPv4 interfaces; use the machine's LAN address in your browser. Check host and container firewall rules if another device cannot connect.
+
+### Allowed hostnames
+
+Perch returns HTTP 403 when the request's `Host` header is not a known name. This stops a malicious website from reaching your dashboard through DNS rebinding. These always work, with any port:
+
+- IPv4 and IPv6 addresses, and `localhost`
+- the machine's hostname, alone or followed by `.local`, `.lan` or `.home.arpa`
+
+Set `PERCH_ALLOWED_HOSTS` to the exact names used by a reverse proxy or custom DNS, for example `PERCH_ALLOWED_HOSTS=perch.example.com,dash.example.org`. Do not include schemes, ports or wildcards; invalid entries are logged and ignored. `X-Forwarded-Host` is not used, so a proxy must pass on a `Host` that is allowed. Hostnames are read at startup.
+
+**Set this before upgrading to v0.1.4** if you use a reverse proxy or custom DNS name.
 
 Perch provides neither authentication nor TLS. Restrict access to a trusted network or put it behind an authenticated HTTPS reverse proxy. Cross-origin browser write rejection does not prevent direct API access by someone who can reach the server.
